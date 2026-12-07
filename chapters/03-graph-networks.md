@@ -1,0 +1,428 @@
+# Chapter 3 — Graph Networks for Security and Fraud
+
+## Learning Objectives
+
+After completing this chapter, you will be able to:
+
+1. Define the core vocabulary of graph theory — nodes, edges, paths, components, degree distributions — and recognize which graph model (directed, weighted, bipartite, heterogeneous, temporal) fits a given problem.
+2. Design a fraud or security graph from payments, identity, device, and login data, including the entity-resolution decisions that determine whether the graph is useful.
+3. Compute and interpret the centrality measures — degree, closeness, betweenness, eigenvector, PageRank, Katz — and explain what each reveals about brokers, collectors, hubs, and critical infrastructure.
+4. Describe how community detection (Louvain, Leiden, label propagation) exposes rings, mule herds, and botnets, and how to evaluate communities without ground truth.
+5. Apply link-analysis heuristics (common neighbors, Jaccard, Adamic–Adar, preferential attachment) to predict hidden relationships, and state the limits of guilt-by-association reasoning.
+6. Engineer graph features for tabular models while obeying the point-in-time rules that prevent label leakage.
+7. Explain how node embeddings and GNNs learn from structure — message passing, GraphSAGE's inductive learning — and the characteristic GNN failure modes on fraud graphs.
+8. Recognize the structural signatures of mule rings, synthetic identity farms, ATO clusters, botnets, and lateral movement, and match each to a detection method.
+9. Choose tooling at the right scale — from NetworkX to graph databases, distributed frameworks, and streaming systems — and articulate the ethical limits of graph-based decisions.
+
+---
+
+## 3.1 Graph Fundamentals
+
+### 3.1.1 What a graph is
+
+A **graph** is a mathematical structure $G = (V, E)$ consisting of a set $V$ of **nodes** (also called vertices) and a set $E$ of **edges** (also called links) connecting pairs of nodes. In security and fraud work, nodes represent *entities* — accounts, customers, devices, IP addresses, merchants, domains, hosts — and edges represent *relationships or events* between them: a payment, a login, a shared phone number, a DNS resolution.
+
+A tabular dataset treats each row as independent; a graph treats the *connections* as first-class data. In fraud and security the connections are often where the signal lives, because attackers must coordinate — sharing infrastructure, moving money through chains of accounts, reusing devices — and coordination creates structure.
+
+Edges come in several flavors, and choosing among them is a modeling decision, not a formality:
+
+- An **undirected graph** has edges with no orientation: "account A shares a device with account B" is symmetric.
+- A **directed graph** (digraph) gives each edge a source and a target: "A paid B" is not "B paid A." Money flow, authentication flow, and network traffic are inherently directed.
+- A **weighted graph** attaches a number to each edge: a payment amount, a login count. Weights distinguish a $5 test transaction from a $50,000 wire.
+- A **multigraph** allows multiple edges between the same pair of nodes — essential when A pays B forty times and each payment is a separate event.
+- A **bipartite graph** has nodes of two types, with edges only *between* types: accounts on one side, devices on the other. Bipartite structure is the natural model for shared-attribute data (Sections 3.2, 3.9).
+- A **heterogeneous graph** (also called a typed or multi-relational graph) has several node types and several edge types: accounts, devices, phones, merchants, joined by *owns*, *uses*, *paid*, *logged in from* relations. Real fraud graphs are heterogeneous; most classical algorithms assume homogeneous graphs, and adapting them is a recurring theme here.
+- A **temporal graph** attaches timestamps to edges. An edge is an *event*: it exists at a moment, not forever. Temporal structure is not optional in fraud work — a relationship formed *after* a transaction cannot explain it (Section 3.6).
+
+### 3.1.2 Representing a graph
+
+Two representations dominate. The **adjacency matrix** $A$ is an $n \times n$ matrix with $A_{ij}$ nonzero when an edge runs from $i$ to $j$ (holding the weight, in a weighted graph). It makes some computations algebraically clean (matrix powers count walks) but costs $O(n^2)$ memory, prohibitive beyond roughly a hundred thousand nodes because real graphs are **sparse**: edges grow roughly linearly with nodes. The **adjacency list** stores each node's neighbors at $O(n + m)$ memory for $m$ edges, and is what practical systems use.
+
+### 3.1.3 Paths, walks, cycles, and connectivity
+
+A **walk** is a sequence of nodes in which consecutive nodes are joined by an edge; walks may revisit nodes. A **path** is a walk with no repeated nodes. A **cycle** is a walk of length at least three returning to its start without repeating intermediate nodes. These distinctions matter operationally: laundering's *layering* stage constructs long paths to obscure provenance, and round-tripping constructs cycles — comparatively rare in legitimate retail flows, which makes cycle and path statistics diagnostic (Section 3.6).
+
+Two nodes are **connected** if a path joins them (in directed graphs one usually uses *weak* connectivity, ignoring direction, or *strong* connectivity, requiring directed paths both ways). A **connected component** is a maximal set of mutually connected nodes A connected graph with no cycles is a **tree**; a directed graph with no directed cycles is a **directed acyclic graph (DAG)** — the shape of attack trees and provenance chains.
+
+### 3.1.4 Degree and degree distributions
+
+The **degree** of a node is the number of edges incident to it. In directed graphs we distinguish **in-degree** (edges arriving) and **out-degree** (edges leaving) — for a money mule, the balance between the two is itself a feature. The **degree distribution** $P(k)$ is the probability that a randomly chosen node has degree $k$.
+
+Real-world graphs — payment networks, login graphs, the web, DNS — are almost never like classical random graphs, whose degree distributions are Poisson and concentrated around the mean. Instead they are **heavy-tailed**: most nodes have small degree, and a few **hubs** have enormous degree. When the tail follows a power law, $P(k) \propto k^{-\gamma}$ (typically $2 < \gamma < 3$), the graph is called **scale-free**. One generative story is **preferential attachment** — new nodes attach preferentially to well-connected nodes ("rich get richer"). In fraud data the same shape also arises mundanely: a popular merchant legitimately has millions of counterparties, a NAT gateway thousands of users, a fraud farm's shared device hundreds of accounts.
+
+Consequences: means mislead (the "average degree" describes almost no actual node); hubs dominate algorithms (one payment processor or shared hosting IP can glue unrelated communities together unless down-weighted); and degree is evidence, never proof — a phone used by 40 accounts is a strong fraud signal, while an IP used by 40,000 accounts is a carrier-grade NAT. What a hub *means* depends on entity type.
+
+**Worked example 3.1 (degree and components).** Consider accounts with payments A→B, B→C, C→A, D→E. The cycle A→B→C→A makes {A, B, C} one weakly connected component; {D, E} is another. In-degrees: A = 1, B = 1, C = 1, D = 0, E = 1; out-degrees: A = 1, B = 1, C = 1, D = 1, E = 0. A, B, and C each have total degree 2 — unremarkable — yet their component contains the graph's only directed cycle, a fact no per-account statistic reveals: node-level numbers look normal; the *pattern of connection* is the anomaly.
+
+### Tools — graph fundamentals
+
+| Tool | What it is for |
+|---|---|
+| **NetworkX** (Python) | Default teaching/prototyping library: construction, components, paths, centrality, communities. Pure Python; comfortable to roughly $10^5$–$10^6$ edges. |
+| **igraph** (Python/R/C) | Far faster classical algorithms (C core); the next step when NetworkX slows down. |
+| **SNAP** (Stanford) | Large-scale network analysis (C++/Python); strong on huge static graphs. |
+| **Graphviz / DOT** | Layout and rendering of small graphs for reports and case files. |
+
+---
+
+## 3.2 Designing a Fraud or Security Graph
+
+Algorithms are interchangeable; graph design is not. The same raw data can yield a graph in which a fraud ring is a visible dense cluster — or one in which it is smeared invisibly across the data.
+
+### 3.2.1 Choosing node and edge types
+
+Start from the questions the graph must answer, then inventory the entity types in your data. For payments fraud, a typical schema draws on four data families:
+
+- **Payments data.** Accounts and cards as nodes; transactions as directed, weighted, timestamped edges — the money-flow backbone.
+- **Identity data.** Customers, applications, national IDs, emails, phone numbers, addresses. Edges: *applied with*, *shares phone with*.
+- **Device data.** Device fingerprints, cookies, IP addresses. Edges: *logged in from*, *transacted from*. Devices are the classic shared infrastructure of fraud farms — and of families and offices.
+- **Login and session data.** Authentication events joining users, devices, IPs, and hosts.
+
+Two design principles recur. First, **prefer bipartite or heterogeneous representations over projections**. Collapsing "accounts that share a device" into direct account–account edges (a **projection** of the bipartite account–device graph) destroys information — you can no longer tell whether two accounts are linked by one device or five, and one popular device manufactures a clique among all its accounts. Keep the device as a node. Second, **make edges carry their evidence**: timestamps, amounts, counts, the observing system. An edge that cannot say when it was observed cannot serve a point-in-time-correct model.
+
+### 3.2.2 Entity resolution is graph construction
+
+Real data does not arrive with clean entity keys: the same person appears as "J. Smith," "John Smith," and "jsmith88"; the same device presents rotating fingerprints. **Entity resolution** — deciding which records refer to the same entity — is therefore not preprocessing before graph construction; it *is* graph construction. Every missed merge splits one entity's activity across two nodes, diluting its degree and hiding its patterns; every false merge fuses two entities into a hub that looks like a fraud aggregator.
+
+Treat resolution as probabilistic and reversible: store match scores, keep source records addressable, and, where stakes justify it, run detection under both conservative and aggressive resolutions to see which conclusions are stable. Attackers exploit the reverse — **identity fragmentation**, splitting activity across near-duplicate identities.
+
+### 3.2.3 Time semantics
+
+In a temporal graph, an edge is an event with a timestamp, and most analytic questions are implicitly time-bounded: "which accounts were connected to this device *in the 30 days before* the disputed transaction?" Three rules follow (Section 3.6): features computed **as of** the decision time, using only earlier edges; labels used only once actually knowable (a chargeback confirmed on day 90 is not a label on day 1); time-respecting train/test splits. A subtler point is **windows**: a device shared yesterday and one shared three years ago are different evidence, so production graphs materialize features over several windows (1 hour, 24 hours, 30 days).
+
+### 3.2.4 Storage models
+
+Where the graph lives determines what questions are cheap:
+
+- **Adjacency in a relational database.** An edge table `(src, dst, ts, weight, type)` answers 1-hop queries with an index and 2-hop queries with a self-join — often sufficient for feature engineering at moderate scale. Multi-hop traversals degrade quickly.
+- **Property-graph databases** (Neo4j, TigerGraph, Amazon Neptune) store nodes and edges as first-class objects, optimized for traversal (Section 3.10).
+- **In-memory / library representations** for batch analytics: load an edge list into NetworkX, igraph, or a distributed framework, compute, and write features back to a feature store. Most production pipelines look like this.
+
+### Tools — graph design and storage
+
+| Tool | What it is for |
+|---|---|
+| **PostgreSQL** (edge tables + recursive CTEs) | Adjacency storage and 1–2 hop feature queries in the SQL ecosystem. |
+| **Neo4j / Cypher** | Native property-graph storage and pattern-matching queries; the common choice for investigator-facing graphs. |
+| **Splink** (Python) | Probabilistic record linkage / entity resolution at scale (Fellegi–Sunter models). |
+| **Zingg / dedupe** | Open-source entity resolution for identity graphs from messy records. |
+
+---
+
+## 3.3 Centrality: Who Matters in the Graph
+
+**Centrality** measures assign each node a score capturing its structural importance. There is no single "true" centrality — each measure encodes a different notion of importance, and choosing one is choosing a question.
+
+### 3.3.1 Degree centrality
+
+**Degree centrality** is simply the node's degree (often normalized by $n-1$): "who is directly connected to the most others?" In fraud graphs, high in-degree identifies **collectors** (accounts receiving from many sources — mule aggregators, proceeds concentrators), high out-degree **distributors**. In identity graphs, high degree on an *attribute* node (a phone, an address) is the shared-attribute signal itself.
+
+### 3.3.2 Closeness centrality
+
+**Closeness centrality** is the reciprocal of the sum of shortest-path distances from a node to all others: nodes that can *reach* everyone quickly score high. It needs the harmonic variant on disconnected graphs, and is rarely most informative on payment graphs.
+
+### 3.3.3 Betweenness centrality
+
+**Betweenness centrality** counts how often a node lies on shortest paths between other pairs of nodes: it measures *brokerage*. A high-betweenness node is a bridge — remove it and the graph fragments. In laundering networks, such accounts are the intermediaries connecting otherwise separate clusters; disrupting them has outsized effect. In enterprise security, a workstation or service account with high betweenness in the authentication graph is a lateral-movement pivot and a hardening priority. Betweenness is expensive ($O(nm)$ with Brandes' algorithm), but it is the most "investigative" measure.
+
+### 3.3.4 Eigenvector centrality and PageRank
+
+**Eigenvector centrality** scores a node by the scores of its neighbors: a node is important if connected to important nodes. Formally it is the leading eigenvector of the adjacency matrix, $Ax = \lambda x$, so $x_i \propto \sum_j A_{ij} x_j$. The idea is right for risk ("connected to risky entities") but the raw version misbehaves on directed graphs — nodes with no in-edges get zero, and score pools in closed subgraphs.
+
+
+**PageRank** fixes this with a behavioral model. Imagine a **random surfer** who follows a random out-edge from the current node with probability $d$ (the **damping factor**, conventionally 0.85) and, with probability $1 - d$, teleports to a uniformly random node. A node's PageRank is the long-run fraction of time the surfer spends there:
+
+$$PR(u) = \frac{1-d}{n} + d \sum_{v \to u} \frac{PR(v)}{\text{outdeg}(v)}$$
+
+The fraud interpretation is direct: score flows along transaction edges, so accounts downstream of many active accounts accumulate it — and with the teleport distribution (**personalization vector**) concentrated on *known fraud* instead of uniform, PageRank becomes a principled guilt-by-association engine: risk diffuses from confirmed bad nodes, decaying with distance (Section 3.5).
+
+**Worked example 3.2 (one PageRank step).** Take the cycle A→B, B→C, C→A and add D→A. Start uniform: every node has score 0.25, and every out-degree is 1, so each node passes its full score to its single target. With $d = 0.85$ and $n = 4$, the teleport term is $0.15/4 = 0.0375$. After one iteration: A receives from C and D: $0.0375 + 0.85 \times (0.25 + 0.25) = 0.4625$; B receives from A: $0.0375 + 0.85 \times 0.25 = 0.25$; C likewise gets $0.25$; a node receiving from nobody gets only $0.0375$. A, fed by two sources, already dominates — and *who* points to you matters, not just how many. Iterating to convergence sharpens the ranking.
+
+### 3.3.5 Katz centrality
+
+**Katz centrality** counts all walks into a node, weighting walks of length $k$ by $\alpha^k$: $x = \alpha A x + \beta \mathbf{1}$. It sits between degree (length-1 walks only) and eigenvector centrality (the limiting case), and suits risk diffusion because the analyst controls the horizon: small $\alpha$ keeps influence local; larger $\alpha$ lets it travel along laundering chains.
+
+### Tools — centrality
+
+| Tool | What it is for |
+|---|---|
+| **NetworkX** `centrality` module | Reference implementations of all measures above, Brandes betweenness included. |
+| **igraph** | Betweenness and PageRank on graphs too large for NetworkX. |
+| **Neo4j Graph Data Science (GDS)** | PageRank, betweenness, and personalized PageRank run natively in the database. |
+| **cuGraph** (NVIDIA RAPIDS) | GPU-accelerated centrality and traversal at large scale. |
+
+---
+
+## 3.4 Community Structure
+
+### 3.4.1 Communities and modularity
+
+A **community** is a set of nodes with denser connections among themselves than to the rest of the graph. Fraud is a team sport — rings share infrastructure, mules report to handlers, bots take orders from the same controller — so communities are the natural unit of investigation.
+
+The standard quality function is **modularity** $Q$, comparing the fraction of edges inside communities against the fraction expected if edges were rewired randomly while preserving degrees:
+
+$$Q = \frac{1}{2m} \sum_{ij} \left[ A_{ij} - \frac{k_i k_j}{2m} \right] \delta(c_i, c_j)$$
+
+$Q$ near 0 means the partition is no better than chance; 0.3–0.7 indicates substantial structure. Modularity has a known **resolution limit**: it can merge small, real communities into larger ones — a problem when the target is a 10-account ring inside a million-account graph.
+
+### 3.4.2 Algorithms
+
+- **Louvain** greedily moves nodes between communities to increase modularity, then aggregates communities into super-nodes and repeats. Fast, widely implemented, the default first pass.
+- **Leiden** adds a refinement phase guaranteeing internally connected communities (Louvain can return disconnected ones) and generally finds better partitions at similar speed. Prefer it when available.
+- **Label propagation** is nearly linear-time: each node iteratively adopts the most common label among its neighbors until stability. Less accurate, but scales to enormous graphs.
+- **Overlapping communities** acknowledge that an account can belong to several groups — a mule may serve two rings. Methods range from clique percolation to mixed-membership models; in practice, analysts often run detection on separate edge-type subgraphs (money flow vs. shared devices) and intersect results.
+
+### 3.4.3 Evaluating communities without ground truth
+
+Usually nobody hands you the true partition. Evaluate by triangulation: (1) *internal quality* — modularity, conductance, density versus a degree-preserving null model; (2) *stability* — do the same communities recur under bootstrap resampling of edges, across time windows, and across algorithms (Louvain vs. Leiden vs. label propagation)? (3) *investigative yield* — what fraction of surfaced communities, when worked, confirm as fraud?
+
+### Tools — community detection
+
+| Tool | What it is for |
+|---|---|
+| **python-louvain / igraph `community_multilevel`** | Louvain in a few lines for prototyping. |
+| **leidenalg** (with igraph) | The Leiden algorithm; the quality default. |
+| **Neo4j GDS** | Louvain, Leiden, and label propagation at database scale. |
+| **GraphFrames** (Spark) | Label propagation and components over very large edge lists. |
+
+---
+
+## 3.5 Link Analysis and Link Prediction
+
+### 3.5.1 Scoring unconnected pairs
+
+**Link prediction** asks: given the current graph, which *non-edges* are most likely to be real relationships — observed or not? The classical heuristics score a pair $(u, v)$ by the overlap of their neighborhoods $\Gamma(u), \Gamma(v)$:
+
+- **Common neighbors:** $|\Gamma(u) \cap \Gamma(v)|$ — the raw count of shared contacts.
+- **Jaccard coefficient:** $|\Gamma(u) \cap \Gamma(v)| \,/\, |\Gamma(u) \cup \Gamma(v)|$ — the count normalized by total neighborhood size.
+- **Adamic–Adar:** $\sum_{w \in \Gamma(u) \cap \Gamma(v)} 1 / \log |\Gamma(w)|$ — shared neighbors count more when *rare*. Sharing a device of degree 3 contributes $1/\log 3 \approx 0.91$; sharing a merchant of degree 10,000 contributes $1/\log 10000 \approx 0.11$. Rare shared neighbors are worth many times the evidence of popular ones — why degree-weighted measures are standard in entity linkage.
+- **Preferential attachment:** $|\Gamma(u)| \cdot |\Gamma(v)|$ — high-degree nodes are likely to connect to everything; a useful baseline, and a warning that naive heuristics mostly rediscover hubs.
+
+
+### 3.5.2 Uses and limits
+
+Link prediction supports **undisclosed-link discovery** (sanctions and PEP screening, where a hidden relationship to a listed party is itself the violation), **entity resolution** (high-scoring pairs are merge candidates), and **ring expansion** (given two confirmed members, who else belongs?). Every predicted link is a hypothesis, not a fact.
+
+### 3.5.3 Guilt by association — and its limits
+
+Much of graph-based fraud detection is **guilt by association**: risk propagates from known-bad nodes to their neighbors. Used with discipline it is legitimate and effective — mules really do cluster around handlers. Used carelessly it produces systematic false positives: the mule's landlord, the fraudster's sibling, every customer of a compromised merchant, every user of a shared IP in housing where connections are shared out of economic necessity. The controls are evidentiary: require *multiple independent* connection types (money flow **and** shared device, not either alone), weight edges by rarity (Adamic–Adar thinking), decay association with distance, and route graph-derived risk into human review at far lower thresholds than you would act on it automatically. The operational rule: **association prioritizes investigation; it must not, by itself, punish** (Section 3.11 returns to the ethics).
+
+### Tools — link analysis
+
+| Tool | What it is for |
+|---|---|
+| **NetworkX** `link_prediction` module | Common neighbors, Jaccard, Adamic–Adar, preferential attachment out of the box. |
+| **Neo4j GDS** link prediction | Adamic–Adar / common-neighbors scoring and ML link-prediction pipelines at scale. |
+| **Splink** | Turns pairwise linkage scores into calibrated entity-resolution decisions. |
+
+---
+
+## 3.6 Graph Features for Machine Learning
+
+Most production fraud systems are not GNNs. They are gradient-boosted trees whose feature set has been *extended with graph features* — done right, the highest-ROI upgrade to a tabular fraud model; done carelessly, a source of label leakage and validation scores that evaporate in production.
+
+### 3.6.1 A taxonomy of graph features
+
+For a target node (an account, at decision time $t$):
+
+- **Structural features.** In/out degree (over several windows), weighted degree (amount in/out), reciprocity (fraction of counterparties who also send back), **clustering coefficient** — the fraction of a node's neighbors connected to each other — and component size.
+- **Neighborhood aggregations.** Statistics over counterparties: mean/max counterparty degree, mean counterparty account age, fraction new or high-risk, and — most powerful and most dangerous — aggregations of *labels*: the fraction of 1-hop and 2-hop neighbors confirmed fraudulent.
+- **Ego-network features.** The **ego network** is the subgraph induced by a node and its neighbors (sometimes to depth 2): its density, triangles through the ego, and how many components the ego's neighbors fall into when the ego is removed (a broker signature — the ego is the only bridge).
+- **Motif and cycle features.** Counts of small recurring subgraphs (**motifs**): triangles, 4-cycles, fan-in/fan-out stars, pass-through chains. A near-1.0 out/in amount ratio with short holding time is the classic mule motif; short directed cycles flag layering.
+- **Centrality features.** Section 3.3's measures, on the appropriate window and subgraph, used directly as inputs.
+
+In code, this is a few lines of NetworkX per feature, joined back to the feature table; the companion lab chapter develops it in full.
+
+### 3.6.2 Label propagation and belief propagation
+
+**Label propagation** (here as a *scoring* method, distinct from the community algorithm of the same name) seeds confirmed-fraud nodes with risk 1 and confirmed-good nodes with 0, then iteratively sets each node's score to a weighted average of its neighbors', letting risk diffuse outward with decay. **Belief propagation** is the probabilistic generalization, passing messages about the likelihood that each node is fraudulent given its neighbors' states; it has powered large deployed systems (fake-account detection at social-network scale) because it is fast, parallelizable, and naturally expresses "fraud is locally correlated." Both produce *scores*, not verdicts, and both inherit Section 3.5.3's caveats.
+
+### 3.6.3 Point-in-time correctness: the leakage rules
+
+Graph features leak in ways tabular features do not, because a node's feature depends on other nodes' data — including their labels and their *future* behavior. These rules are the difference between a valid model and a fiction.
+
+1. **Compute every feature as of time $t$.** When scoring a transaction at time $t$, the graph may contain only edges with timestamps $\le t$. The counterparty's *later* transactions — including the ones that got them caught — must not influence the features.
+2. **Use only labels confirmed before $t$.** "Fraction of neighbors confirmed fraud" may count only neighbors whose fraud was *confirmed* (chargeback posted, case closed) before $t$ — not neighbors whose fraud occurred before $t$ but was discovered after. Discovery date, not event date, is the honest timestamp: it is what a production system could have known.
+3. **Split by time, never randomly.** Random splits place a ring's members on both sides; the model learns the ring's signature from training members and "predicts" test members who share their devices and counterparties — leakage through the graph itself. Train on the past, test on the future, rebuild features within each period's window.
+4. **Beware transductive shortcuts.** Any pipeline step touching the full dataset — PageRank on the complete graph, embeddings fit on all nodes, global statistics — quietly imports future information. Recompute inside the training window, or document why a step is time-invariant.
+
+A useful audit: pick a test transaction and ask of every feature, "could this number have been computed, exactly as it stands, when the transaction occurred?" If any answer is no, the evaluation is invalid, however good it looks.
+
+### Tools — graph feature engineering
+
+| Tool | What it is for |
+|---|---|
+| **NetworkX / igraph** | Batch computation of structural, ego-network, and centrality features over windowed edge lists. |
+| **Feature stores (Feast, Tecton)** | Serving point-in-time-correct features in production; their point-in-time joins exist precisely to enforce Rule 1. |
+| **dbt + warehouse SQL** | Windowed aggregations (velocity, counterparty stats) as versioned transformations. |
+| **Neo4j GDS** | Centrality/community features computed where the graph lives, written back as node properties. |
+
+---
+
+## 3.7 Node Embeddings
+
+### 3.7.1 From structure to vectors
+
+A **node embedding** maps each node to a low-dimensional dense vector (typically 32–256 dimensions) such that graph proximity becomes vector proximity: nodes close in the graph, or playing similar structural roles, receive similar vectors. Embeddings capture *latent* similarity hand-engineered features miss — two mules sharing no attribute may still embed near each other because their neighborhoods have the same shape.
+
+### 3.7.2 Random-walk methods
+
+**DeepWalk** performs truncated random walks from each node, treats walks as "sentences" and nodes as "words," and trains a word2vec-style model: nodes that co-occur in walks get similar embeddings. **node2vec** refines the walk with two parameters — a return parameter $p$ and an in-out parameter $q$ — biasing walks between breadth-first behavior (staying local, capturing *structural roles*: hub, bridge) and depth-first behavior (wandering far, capturing *community membership*). Fraud work wants both settings: role similarity finds mules by shape, community similarity finds rings by membership.
+
+### 3.7.3 Matrix-factorization approaches
+
+A second family factorizes a node-similarity matrix: the adjacency matrix, its powers (multi-hop proximity), or PMI matrices derived from walk statistics. GraRep, HOPE, and the closed-form view of DeepWalk as implicit factorization belong here. Factorization is deterministic and analyzable; walk-based methods are stochastic but scale more easily. Both are **transductive** — embeddings cover only nodes seen in training, so a new account has none until refit (Section 3.8's inductive methods address this).
+
+### 3.7.4 Using embeddings
+
+Standard uses: as **features** appended to a GBM (often the largest graph-derived lift after label-aggregation features); for **similarity search** (given one confirmed mule, retrieve its nearest embedded accounts as leads — with Section 3.5.3's caveats); and for **clustering and visualization** (project to 2D — rings and farms often appear as visible clumps). Evaluate embeddings by downstream performance on a time-split test, never by reconstruction quality.
+
+### Tools — embeddings
+
+| Tool | What it is for |
+|---|---|
+| **node2vec (reference implementation / PyTorch Geometric)** | Biased random-walk embeddings with $p, q$ control. |
+| **KarateClub** (Python) | Node-embedding and community algorithms (DeepWalk, node2vec, HOPE) with a scikit-learn-style API. |
+| **StellarGraph** | Embeddings and GNNs emphasizing heterogeneous graphs. |
+| **UMAP** | Reducing embeddings to 2D for visualization and cluster review. |
+
+---
+
+## 3.8 Graph Neural Networks
+
+### 3.8.1 Message passing
+
+A **graph neural network (GNN)** learns node representations by **message passing**: in each layer, every node (1) collects its neighbors' current representations, (2) aggregates them (mean, sum, max, or attention-weighted), and (3) updates its own representation by combining the aggregate with its previous state. After $k$ layers, a node's representation summarizes its $k$-hop neighborhood; a classifier head on the final representations performs node classification (is this account fraudulent?).
+
+### 3.8.2 The main architectures
+
+- **GCN (graph convolutional network)** aggregates neighbors with degree-normalized averaging — a spectral method simplified into a spatial one. Simple, strong baseline; normalization by $\sqrt{d_u d_v}$ stops hubs from dominating.
+- **GraphSAGE** samples a fixed number of neighbors per node and learns *aggregator functions* rather than per-node embeddings. It is **inductive**: it can embed a node it has never seen — an account opened this morning — from its features and first transactions. In fraud, where nodes of interest are disproportionately new, inductiveness decides whether a GNN is deployable at all.
+- **GAT (graph attention network)** learns attention weights over neighbors, discounting irrelevant counterparties (the giant merchant) and amplifying informative ones (the rare shared counterparty). The weights also offer a first, imperfect step toward explanation.
+- **Temporal GNNs** — models such as **TGN (temporal graph network)** maintain a memory state per node, updated as timestamped events arrive, so representations reflect *when* edges occurred, not just that they occurred.
+
+### 3.8.3 Training at scale
+
+Full-graph training does not fit production graphs. The standard machinery: **neighbor sampling** (each layer expands only a sampled subset of neighbors — GraphSAGE's approach), **mini-batching** over target nodes with their sampled subgraphs, and cluster-based batching for very large graphs. Frameworks (PyTorch Geometric, DGL) implement this. Inference has the same shape: scoring one transaction requires fetching its multi-hop neighborhood within the latency budget — an infrastructure commitment, not a modeling detail.
+
+
+### 3.8.4 Failure modes
+
+- **Over-smoothing.** As layers stack, repeated averaging makes representations converge; beyond 2–3 layers, nodes in the same broad region become indistinguishable. Deep GNNs need residual connections and care; shallow is usually right for fraud.
+- **Heterophily.** Many GNNs implicitly assume **homophily** — connected nodes resemble each other. Fraud graphs are often **heterophilic**: a mule's neighbors are mostly *legitimate* victims and merchants; a compromised host connects to ordinary servers. Averaging a fraud node's neighborhood then dilutes exactly the signal sought. Mitigations: separate ego- and neighbor-embeddings, edge-type-aware (heterogeneous) models, or Section 3.6's feature-based methods, which make no homophily assumption.
+- **Hub domination and sampling bias.** Neighbor sampling on heavy-tailed graphs over-samples hubs; a merchant appearing in every batch teaches the model merchant-ness, not fraud.
+- **Adversarial fragility.** Attackers who know a GNN is deployed can add edges (transact with prestigious counterparties) to launder a node's neighborhood — the graph analogue of adversarial examples, and cheaper to execute.
+
+GNNs earn their complexity when relationships are heterogeneous, temporal, and too patterned for hand features, *and* the organization can operate the serving infrastructure; otherwise Sections 3.6–3.7 deliver most of the value.
+
+### Tools — GNNs
+
+| Tool | What it is for |
+|---|---|
+| **PyTorch Geometric (PyG)** | The dominant GNN framework; GCN, GraphSAGE, GAT, TGN and neighbor-sampling loaders. |
+| **DGL (Deep Graph Library)** | GNN framework with strong distributed-training support. |
+| **Spektral** | GNNs on Keras/TensorFlow. |
+| **NVIDIA cuGraph / PyG GPU loaders** | GPU acceleration for sampling and message passing. |
+
+---
+
+## 3.9 Anomaly and Fraud Detection on Graphs
+
+### 3.9.1 Structural anomaly patterns
+
+Graph anomaly detection looks for substructures that violate the graph's normal patterns. Three families cover most practice. **Dense-subgraph detection** searches for node sets with suspiciously many internal edges relative to their size — rings and coordinated bots form near-cliques or dense bipartite cores that legitimate behavior rarely produces; algorithms optimize density or related "suspiciousness" objectives incorporating weights and timestamps. **Sudden structural change** detection watches node or community statistics over time — degree, neighbor turnover, counterparty entropy — for bursts: an account dormant for a year that acquires 200 new counterparties in a day is anomalous whatever the amounts. **Scan statistics** slide a window over time or neighborhoods, testing whether event counts inside exceed expectation — natural for bursts such as mass account creation from one device block.
+
+### 3.9.2 Case patterns
+
+**Money-mule rings.** Structure: fan-in from many victims to mules, pass-through chains, fan-out to collectors; amounts in ≈ amounts out, minimal balance retention, short holding periods. Signature: pass-through motifs, tight transaction communities, devices/phones shared across "unrelated" mules. Detection: motif features + community detection + label propagation from confirmed collectors.
+
+**Synthetic identity farms.** A synthetic identity pairs a real (often a child's or dormant) ID number with fabricated attributes, then nurtures the credit file. The signature is *bipartite*: identities on one side, shared attributes (addresses, phones, emails, authorized-user links to real accounts — **piggybacking**) on the other. Farms appear as dense bipartite cores: twenty identities sharing three addresses and four phones in combinations no family produces. Detection: bipartite community detection and attribute-node degree analysis; entity resolution (Section 3.2.2) is the battleground.
+
+**Account-takeover (ATO) clusters.** After a credential-stuffing run, many accounts suddenly log in from new devices/IPs and change contact attributes or add payees. Signature: a burst of first-ever edges between accounts and a small set of devices, whose account-degree spikes within hours. Detection: edge-novelty features (first-seen account–device pairs), scan statistics over device/IP nodes, velocity features on attribute changes.
+
+**Botnets.** Infected hosts form a community in the host–domain bipartite graph via shared command-and-control (C2) domains. Two evasions are themselves graph problems. **Fast-flux** rotates the IPs a C2 domain resolves to, so the domain node accumulates an abnormally large, churning IP-neighbor set. **Domain generation algorithms (DGAs)** produce thousands of candidate domains daily, few registered; the *query* graph shows many hosts suddenly resolving algorithmically random, mostly nonexistent domains — detectable from the names' lexical structure and shared-failure patterns. Detection: bipartite community detection over DNS graphs; degree/churn features on domain and IP nodes.
+
+**Lateral movement in enterprise networks.** Once inside, an attacker moves host to host using legitimate credentials — each hop a normal-looking authentication. In the **authentication graph** (users and service accounts × hosts, edges timestamped logons), normal behavior is highly regular: users touch a small, stable set of hosts. Lateral movement creates first-ever user–host edges, paths toward high-value servers that shorten over time, and accounts whose host-degree or betweenness (Section 3.3.3) jumps. Detection: edge-novelty scoring, path analysis toward crown-jewel assets, centrality change monitoring. This is among security's highest-value graph applications because per-event detection fails — every logon is legitimate; only the *pattern* is malicious.
+
+### Tools — graph anomaly detection
+
+| Tool | What it is for |
+|---|---|
+| **NetworkX / igraph** | Prototyping dense-subgraph, motif, and burst features on extracted subgraphs. |
+| **Neo4j GDS** | Community + centrality pipelines feeding case-generation systems. |
+| **Zeek / Suricata logs + Passive DNS** | The raw telemetry from which host–domain and authentication graphs are built. |
+| **BloodHound** | The canonical authentication/privilege-graph tool for Active Directory: collects ACL and session edges and finds attack paths to Domain Admin — an applied lesson in betweenness and path analysis. |
+
+---
+
+## 3.10 Scale and Systems
+
+### 3.10.1 When NetworkX stops being enough
+
+NetworkX loads the whole graph into Python objects; it is comfortable into the low millions of edges and painful beyond that — its betweenness on a million-node graph is not a batch job, it is a research project. The escalation ladder: **igraph** (C core, roughly 10–50× faster) → **graph databases** for traversal-heavy interactive work → **distributed frameworks** for full-graph batch algorithms → **GPU libraries**. Choose by *query pattern*, not fashion: feature pipelines are batch scans (frameworks), investigations are traversals (databases), prototypes neither.
+
+### 3.10.2 Graph databases
+
+- **Neo4j** — the most widely deployed property-graph database; Cypher query language, GDS algorithm library, Bloom for visual exploration. The default for investigator-facing fraud graphs.
+- **TigerGraph** — property-graph database built for deep-link analytics at scale (GSQL); common in large financial-institution deployments.
+- **Amazon Neptune** — AWS-managed graph database supporting property graphs (Gremlin/openCypher) and RDF (SPARQL); chosen when the estate is AWS-native.
+
+### 3.10.3 Distributed and streaming processing
+
+- **Spark GraphFrames** — DataFrame-based graph analytics on Apache Spark: connected components, label propagation, motif finding over edge lists too large for one machine.
+- **Apache Spark GraphX** — the older RDD-based graph API; largely in maintenance mode, superseded by GraphFrames for new work.
+- **Streaming graphs** — Flink and Kafka-fed incremental pipelines maintain *evolving* features: windowed degrees, first-seen pairs, counterparty statistics updated per event. Production streaming layers compute bounded neighborhood features rather than full graph algorithms, because latency budgets forbid deep traversal at decision time; deep analysis happens offline.
+
+### Tools — scale and systems
+
+| Tool | What it is for |
+|---|---|
+| **Apache Spark + GraphFrames** | Batch graph algorithms over warehouse-scale edge lists. |
+| **Apache Kafka / Flink** | Streaming edge ingestion and incremental neighborhood features. |
+| **Neo4j / TigerGraph / Neptune** | Persistent graph storage and traversal (see 3.10.2). |
+| **Gephi** | Open-source interactive exploration and layout of medium graphs. |
+| **Cytoscape** | Open-source network visualization with a strong plugin ecosystem. |
+| **Neo4j Bloom** | Investigator-oriented visual exploration over Neo4j. |
+| **yFiles** | Commercial SDK for custom investigation UIs with automatic layouts. |
+
+---
+
+## 3.11 Ethics and Limits
+
+Graph methods amplify both signal and harm, and a textbook that taught only the mechanics would be negligent.
+
+**Guilt by association harms real people.** A risk score inherited from one's neighbors can freeze the accounts of the fraudster's family, a mule's unwitting landlord, or every customer of a compromised merchant — people with no act to answer for, facing a process that cannot explain itself in terms of anything *they* did. Section 3.5.3's rules (multiple independent link types, rarity weighting, distance decay, human review) are ethical controls as much as statistical ones.
+
+**Network features amplify bias.** Relationship data encodes social and economic structure: shared devices, addresses, and IPs correlate with poverty, multigenerational households, immigrant communities, and informal economies. A model that penalizes "shared infrastructure" without calibration penalizes people who share out of necessity — and feedback loops compound it, as more scrutiny produces more confirmed cases in the scrutinized group, which "validates" the scrutiny. Fairness auditing must test outcomes *by community structure*, not only by protected class.
+
+**Relationship data is sensitive data.** A transaction graph reveals associations, movements, and vulnerabilities far beyond any single record. Graph datasets resist anonymization (degree sequence and neighborhood form a re-identifying fingerprint), so govern graph tooling like the raw data: purpose limitation, audit trails.
+
+**Explainability is limited, and honesty about it is required.** "Your account scored highly because of its position in a network containing confirmed fraud" may be the true explanation and still be inadequate — to the customer, a regulator, an investigator. GNNs deepen the problem (Section 3.8.4). Mitigations: log the specific edges and subgraphs that drove a referral so a human can re-derive the concern, and reserve automated adverse action for signals grounded in the customer's own behavior.
+
+---
+
+## Chapter Summary
+
+- A graph models entities as nodes and relationships as edges; the choice among directed, weighted, multigraph, bipartite, heterogeneous, and temporal variants is the first and most consequential modeling decision. Real fraud/security graphs are sparse and heavy-tailed — scale-free degree distributions create hubs that dominate naive statistics and algorithms.
+- Graph design determines detection power: keep shared attributes as nodes rather than projecting them away, treat entity resolution as graph construction, carry timestamps on every edge, choose storage by query pattern.
+- Centrality measures answer different questions: degree finds collectors and shared infrastructure, betweenness finds brokers and pivots, closeness finds fast spreaders, eigenvector/PageRank diffuse importance or risk along edges, Katz interpolates with a tunable horizon. Personalized PageRank is guilt-by-association made precise — useful for prioritization, dangerous as a verdict.
+- Communities are the unit of investigation: Louvain and (preferably) Leiden optimize modularity, label propagation scales, and rings, mule herds, and botnets all present as communities. Without ground truth, evaluate by internal quality, stability, and investigative yield.
+- Link-prediction heuristics score hidden relationships; degree-weighted measures such as Adamic–Adar capture the value of rare shared neighbors. Predicted links are hypotheses, not facts.
+- Graph features for tabular models — structural, neighborhood, ego-network, motif, centrality — plus label/belief propagation scores are the production workhorse. Their validity rests on point-in-time correctness: features as of time $t$, labels confirmed before $t$, time-based splits.
+- Node embeddings (DeepWalk, node2vec, factorization) turn structure into vectors but are transductive. GNNs learn the aggregation via message passing; GraphSAGE's inductiveness suits new-account fraud, while over-smoothing, heterophily, hub domination, and adversarial edge injection are the standing failure modes.
+- Detection targets structural signatures: dense subgraphs, structural bursts, scan statistics — mule pass-through motifs, synthetic-identity bipartite cores, ATO first-seen-edge bursts, botnet DNS communities, lateral movement in authentication graphs.
+- Scale is a ladder — NetworkX, igraph, graph databases (Neo4j, TigerGraph, Neptune), Spark GraphFrames, streaming pipelines, GPU libraries — climbed by query pattern, not fashion.
+- Graph risk is associational evidence. Deployed without multiple-signal requirements, rarity weighting, fairness auditing, and human review, it punishes proximity instead of conduct.
+
+## Review Questions
+
+1. A colleague proposes modeling a payments dataset as an undirected, unweighted graph with one node type. Identify three kinds of information this discards, and for each, name a fraud pattern that becomes harder to detect.
+2. In Worked Example 3.1, every node in {A, B, C} has total degree 2, the same as D and E. Explain why a degree-based alert would miss the ring, and name two other analyses from this chapter that would surface it.
+3. Your graph contains a national retail chain with in-degree 2,000,000 and a phone number with degree 40. Both are "hubs." Explain why the two hubs carry opposite evidentiary weight, and how Adamic–Adar formalizes the difference.
+4. An investigator asks for "the most important accounts" in a laundering network, to plan arrests that maximally fragment the operation. Which centrality measure best matches the request, and why? What different measure (and operational goal) would PageRank serve?
+5. A Louvain run returns modularity 0.62 and a community of 4,000 accounts. Give two reasons to distrust this community as a fraud case, referencing the resolution limit and Section 3.4.3's evaluation methods.
+6. A model uses the feature "fraction of 2-hop neighbors who are fraud" and achieves near-perfect validation performance under a random train/test split. List every leakage channel you can identify, and redesign the evaluation to eliminate each.
+7. Why is GraphSAGE generally preferable to node2vec embeddings for scoring newly opened accounts? State the property responsible and the failure it prevents.
+8. Fraud graphs are described as often heterophilic. Explain what that means concretely for a money mule's neighborhood, and trace its consequence for a 3-layer GCN's representation of that mule.
+9. Compare the graph signatures of a synthetic identity farm and a botnet. Both are found in bipartite graphs — which graphs, which node types form the two sides, and what does a "dense core" mean in each case?
+10. Your organization proposes automatically declining every applicant who shares a device with a confirmed fraudster. Critique this policy on evidentiary sufficiency, bias amplification, and explainability, and propose a defensible alternative that still uses the graph signal.
