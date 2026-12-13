@@ -17,6 +17,9 @@ After working through this chapter, you should be able to:
 9. Describe the cloud shared responsibility model and misconfiguration's role in cloud breaches.
 10. Outline how a SOC detects, investigates, and responds to incidents (NIST life cycle), and situate controls within governance frameworks (NIST CSF, ISO 27001, CIS).
 11. Discuss emerging areas: adversarial ML, LLM application security, IoT/OT security, supply-chain attacks.
+12. Assemble a prevent/detect/respond solution stack for each major problem area — ransomware, credential attacks, web vulnerabilities, cloud misconfiguration, insider threat, supply-chain compromise, exfiltration (§1.13).
+13. Evaluate new defensive approaches — zero trust, deception, collective defense, threat hunting, attack simulation, passkeys, confidential computing, post-quantum migration — and where each fits (§1.14).
+14. Frame machine learning for security problems: handle extreme imbalance and the base-rate fallacy, choose methods for malware/network/phishing/UEBA/log/graph detection, defend against adversarial ML, and evaluate at a fixed alert budget (§1.15).
 
 ---
 
@@ -481,6 +484,224 @@ A **supply-chain attack** compromises a trusted component — vendor software, a
 
 ---
 
+---
+
+## 1.13 Solving the Problems: A Defense Playbook
+
+The preceding sections described how attacks work. This section inverts the question: for each major problem, what does a working solution actually look like? The pattern to notice is that every serious answer has three parts — **preventive controls** that stop the attack or shrink its reach, **detective controls** that notice it when prevention fails, and **response and recovery** capability that limits damage and restores service. A control set missing any leg is fragile: prevention alone assumes perfection, detection without response is just well-documented loss, and recovery without prevention means restoring into the same hole. This is defense in depth (§1.1.3) made concrete, problem by problem.
+
+### 1.13.1 Malware and ransomware
+
+Prevention starts with reducing what can execute and what it can reach. **Application allowlisting** (Microsoft AppLocker, WDAC) permits only approved binaries to run; **macro policies** disable Office macros from the internet by default; email gateways (Proofpoint, Mimecast, Microsoft Defender for Office 365) detonate attachments in sandboxes before delivery. **Least privilege** does quiet, decisive work here: ransomware running as a standard user cannot encrypt shares it cannot write to, so removing local admin rights and tiering administrative accounts caps the blast radius. Patching internet-facing systems on a short SLA — days, not quarters, for exploited vulnerabilities — closes the vulnerability-scanning entry point.
+
+Detection is behavioral. **EDR** platforms (CrowdStrike Falcon, Microsoft Defender for Endpoint, SentinelOne) watch process trees, memory, and file-system behavior — mass file renames with high entropy, shadow-copy deletion, credential dumping — rather than matching signatures, which is how fileless and never-before-seen malware gets caught. **Canary files** planted in shares trip an alert the moment encryption begins.
+
+Response and recovery hinge on one asset: **backups the attacker cannot reach**. The working standard is the 3-2-1 rule (three copies, two media, one offsite) hardened with **immutable or offline copies** — object-lock storage (S3 Object Lock, Veeam immutability), air-gapped tape, or a backup account with credentials separate from production, so a compromised domain admin cannot delete them. Backups must be *tested* by restoring, because an untested backup is a hypothesis. Double extortion (§1.3) means recovery is only half the answer; the other half is minimizing what can be stolen in the first place — data classification, retention limits, and egress monitoring (§1.13.8).
+
+### 1.13.2 Network intrusion
+
+Prevention is about shrinking and dividing the network. **Segmentation** separates user workstations, servers, OT, and guest traffic so a foothold in one zone is not a foothold everywhere; **microsegmentation** (Illumio, VMware NSX, cloud security groups) pushes this to per-workload rules. **Next-generation firewalls** (Palo Alto, Fortinet) filter by application and user identity, not just port; exposed services are minimized, and remote access moves from broad VPNs to **ZTNA** (zero trust network access — Zscaler, Cloudflare Access) that grants per-application access after identity and device checks.
+
+Detection comes from watching traffic, because encrypted payloads still leak metadata. **Network detection and response (NDR)** tools (Zeek, Suricata, Vectra, Darktrace) log connections, DNS queries, and TLS fingerprints; beaconing to command-and-control, unusual east-west movement, and protocol anomalies stand out against baselines. Response is containment: isolate the host at the switch or EDR, block the C2 domain, and hunt the same indicators across the fleet before reimaging anything — wiping the first machine found destroys the evidence needed to find the rest.
+
+### 1.13.3 Credential attacks and phishing
+
+This is the highest-leverage problem in the chapter, because valid credentials are behind a large share of breaches. The preventive centerpiece is **phishing-resistant MFA**: FIDO2 security keys and **passkeys** (WebAuthn) bind the credential to the legitimate site's origin, so a lookalike phishing page simply cannot elicit a usable response — defeating both credential harvesting and adversary-in-the-middle relays (§1.6). Around it: **conditional access** (Microsoft Entra ID, Okta) that weighs device health, location, and sign-in risk before granting access; breached-password screening and rate limiting against credential stuffing; DMARC/SPF/DKIM enforcement so the organization's own domain cannot be spoofed; and external-email banners plus one-click phish reporting to turn users into sensors.
+
+Detection watches authentication itself: impossible travel, token replay, MFA fatigue patterns (repeated push prompts), and **identity threat detection** (Microsoft Defender for Identity, Okta ThreatInsight) flagging anomalous sign-ins. Response is fast revocation — kill sessions and tokens, not just reset the password, since stolen session cookies survive password changes.
+
+### 1.13.4 Web and application vulnerabilities
+
+Prevention is the secure SDLC (§1.7.2) operated seriously: parameterized queries and output encoding as non-negotiable coding standards, **SAST** (Semgrep, CodeQL) and **dependency scanning** (Snyk, Dependabot) in CI, **DAST** against running applications, and secrets scanning so credentials never reach repositories. A **web application firewall** (Cloudflare, AWS WAF) buys time against known exploit patterns while code is fixed — virtual patching, not a substitute for patching. Authorization checks on every object (the broken-access-control lesson) and rate limiting on sensitive endpoints round out the preventive layer.
+
+Detection relies on application-layer logging — authentication failures, authorization denials, anomalous query patterns — fed to the SIEM, plus runtime protection (RASP) in high-value apps. Response means patching under SLA, rotating any exposed secrets, and checking logs backward for exploitation before the fix, because the vulnerability was live before it was known.
+
+### 1.13.5 Cloud misconfiguration
+
+Cloud breaches are usually configuration breaches (§1.8.2), so the solution is continuous, automated checking rather than periodic audits. **CSPM** tools (Wiz, Prisma Cloud, Microsoft Defender for Cloud) scan accounts for public storage, open security groups, unencrypted volumes, and over-permissive IAM, and increasingly **auto-remediate** the clear-cut cases. **Infrastructure as code** (Terraform) with policy checks in the pipeline (Checkov, OPA) prevents misconfiguration from being deployed at all, and guardrails — SCPs in AWS Organizations, Azure Policy — make dangerous states impossible rather than merely detected. Least-privilege IAM, short-lived credentials, and workload identity instead of stored keys limit what any single mistake exposes. Detection is cloud audit logging (CloudTrail, Azure Activity Log) alerting on privilege escalation and unusual API calls; response is revoking keys, snapshotting for forensics, and fixing the policy that allowed the state, not just the resource.
+
+### 1.13.6 Insider threat
+
+Insiders abuse legitimate access, so prevention is structural: least privilege with **just-in-time elevation** (CyberArk, BeyondTrust, Entra PIM) so standing privilege is rare, separation of duties on sensitive actions, data-loss-prevention controls on bulk export, and prompt, complete deprovisioning when people leave. Detection is behavioral — **UEBA** (user and entity behavior analytics, §1.15) baselines each user's normal data access and flags mass downloads, off-hours access to unrelated systems, or a departing employee staging files. Response must be coordinated with HR and legal from the first alert; insider cases are employment and sometimes criminal matters, and sloppy handling destroys both evidence and trust.
+
+### 1.13.7 Supply-chain compromise
+
+SolarWinds (§1.12.3) taught that a valid signature proves origin, not safety. Prevention: **SBOMs** (Syft) to know what components are inside your software, pinned and vetted dependencies, private artifact registries that proxy and scan upstream packages, and build-integrity frameworks (**SLSA**, Sigstore/cosign) that make provenance verifiable. Vendor risk assessment and contractual security requirements extend the perimeter contractually. Detection assumes some component will still be compromised: egress monitoring catches backdoors phoning home, EDR watches trusted software behaving untrustedly, and anomaly detection on update traffic flags the unusual. Response is the ability to answer "are we affected?" in hours — which is exactly what the SBOM buys — then isolate, roll back to a known-good version, and rotate credentials the component could reach.
+
+### 1.13.8 Data exfiltration
+
+Exfiltration is the monetization step for extortion and espionage, so it deserves its own controls. Prevention: **data classification** so you know what matters, encryption with managed keys, DLP (Microsoft Purview, Netskope, Zscaler) on email, endpoints, and cloud apps, and egress filtering that allows only sanctioned destinations from servers. Detection: volume anomalies (a workstation uploading gigabytes), DNS tunneling signatures, uploads to personal storage or paste sites, and CASB visibility into shadow SaaS. Response: cut the channel, scope what left from logs, and start the notification clock (§1.10.2) — which is why logging egress *before* an incident matters.
+
+### 1.13.9 The playbook at a glance
+
+| Problem | Prevent | Detect | Respond / recover |
+|---|---|---|---|
+| Malware / ransomware | Allowlisting, macro policy, least privilege, fast patching | EDR behavior analytics, canary files | Immutable/offline backups, tested restores, host isolation |
+| Network intrusion | Segmentation, NGFW, ZTNA | Zeek/Suricata, NDR, DNS analytics | Isolate hosts, block C2, fleet-wide indicator hunt |
+| Credential attacks / phishing | FIDO2/passkeys, conditional access, DMARC | Impossible travel, token replay, ITDR | Revoke sessions/tokens, reset credentials |
+| Web/app vulnerabilities | Secure SDLC, SAST/DAST/SCA, WAF | App logging to SIEM, RASP | Patch under SLA, rotate secrets, retrospective log review |
+| Cloud misconfiguration | CSPM, IaC policy checks, guardrails, least-privilege IAM | CloudTrail/activity-log alerting | Revoke keys, fix the policy, forensic snapshot |
+| Insider threat | JIT elevation, separation of duties, DLP, deprovisioning | UEBA baselines, bulk-export alerts | HR/legal-coordinated investigation |
+| Supply-chain compromise | SBOM, pinned dependencies, SLSA/Sigstore, vendor review | Egress monitoring, EDR on trusted software | Scope via SBOM, roll back, rotate exposed credentials |
+| Data exfiltration | Classification, encryption, DLP, egress filtering | Volume anomalies, DNS tunneling, CASB | Cut channel, scope loss, notification duties |
+
+Two cross-cutting disciplines make the table work. **Patching SLAs** tied to exploitation reality — internet-facing and known-exploited flaws (CISA's KEV catalog) in days, everything else on a risk-ranked cadence — remove the vulnerabilities attackers actually use. And **segmentation plus least privilege** ensure that when (not if) a layer fails, the failure is a contained incident rather than a company-wide event. No single control suffices because attackers route around any one of them; the stack works because defeating it requires defeating several independent mechanisms at once, while the defender needs only one of them to notice.
+
+### Tools of the trade — the defense playbook
+
+| Tool | What it is for |
+|---|---|
+| CrowdStrike Falcon / Defender for Endpoint / SentinelOne | Behavioral EDR: prevention, detection, and host isolation |
+| Veeam / S3 Object Lock | Immutable backups ransomware cannot encrypt or delete |
+| Illumio / Zscaler / Cloudflare Access | Microsegmentation and zero trust network access |
+| Entra ID Conditional Access / Okta | Risk-based access decisions; FIDO2/passkey enforcement |
+| Wiz / Prisma Cloud / Defender for Cloud | CSPM: finding and fixing cloud misconfiguration continuously |
+| Microsoft Purview / Netskope | DLP and CASB: controlling where data can go |
+
+---
+
+## 1.14 New Approaches to Fighting Cybercrime
+
+The playbook above is necessary but not sufficient: it is largely the discipline of the last two decades, executed well. Attackers industrialized — ransomware-as-a-service, initial-access brokers, AI-generated phishing at scale — and defense has responded with architectural shifts rather than more of the same controls. This section surveys the approaches that define modern practice.
+
+### 1.14.1 Zero trust in practice
+
+Zero trust (§1.1.5) stops being a slogan when it becomes specific mechanisms. **Identity becomes the perimeter**: every request carries a verified identity (user or workload), a device-health signal, and context, and a policy engine decides per session — implemented in Entra ID Conditional Access, Okta, Google BeyondCorp, and ZTNA products. **Microsegmentation** replaces the flat internal network with per-workload rules, so lateral movement requires defeating policy at every hop. **Continuous verification** replaces the one-time login: session risk is re-evaluated as signals change, and access is revoked mid-session when a device falls out of compliance. The design assumption throughout is **assume breach** — the question is not how to keep attackers out forever, but how little they can reach and how quickly they are seen once in.
+
+### 1.14.2 Deception technology
+
+Deception turns the attacker's need to explore into a detection opportunity. **Honeypots** — decoy systems that no legitimate user should touch (Canarytokens, Thinkst Canary; open-source T-Pot) — produce alerts with almost no false positives, because any interaction is suspicious by definition. **Honeytokens** generalize the idea to data: fake credentials in a password vault, a decoy database record, a canary AWS key committed where a thief would find it. When the token is used, you learn not just that you were breached but what the attacker took and where they are operating from. Deception is cheap, quiet, and uniquely informative; its alerts deserve immediate investigation precisely because they so rarely fire innocently.
+
+### 1.14.3 Collective defense and threat intelligence sharing
+
+No organization sees enough attacks alone. **Information Sharing and Analysis Centers (ISACs)** — FS-ISAC for finance, H-ISAC for health, and their peers — pool indicators and incident lessons within sectors. Machine-readable sharing runs on **STIX/TAXII**, the standard format and transport for threat intelligence, with **MISP** the widely used open-source platform for collecting, correlating, and redistributing it. Commercial feeds (Recorded Future, Mandiant, CrowdStrike Intelligence) add adversary tracking: which group, which infrastructure, which techniques — so a defender can prioritize the ATT&CK techniques their actual adversaries use rather than all of them. The shift is from defending against generic "hackers" to defending against named, tracked opponents whose next move is partially predictable.
+
+### 1.14.4 Threat hunting, purple teaming, and breach-and-attack simulation
+
+Detection rules catch known patterns; **threat hunting** assumes some intrusions match no rule and sends analysts looking for them hypothesis-first — "if an attacker used valid accounts here, what would the logs show?" — using ATT&CK as the hypothesis menu. **Purple teaming** collapses the red/blue divide: attackers and defenders work the same scenario together, executing a technique and immediately checking whether telemetry and alerts caught it, then fixing the gap on the spot. **Breach-and-attack simulation (BAS)** platforms (SafeBreach, AttackIQ, Picus) automate that loop continuously, safely emulating adversary techniques against production controls to measure — rather than assume — that detections still fire after every configuration change. The common thread: security posture as a measured quantity, re-verified constantly, instead of an annual audit finding.
+
+### 1.14.5 Attack surface and exposure management
+
+You cannot defend assets you do not know exist. **External attack surface management (EASM)** tools (Censys, Palo Alto Cortex Xpanse, Microsoft Defender EASM) continuously discover an organization's internet-facing footprint — forgotten subdomains, shadow cloud accounts, exposed databases — from the attacker's viewpoint. The broader discipline, **continuous threat exposure management (CTEM)**, extends this inward: inventory everything, prioritize by exploitability and business impact, and validate that remediation actually reduced exposure. It replaces the scan-and-patch treadmill (§1.11) with a risk-ordered program aimed at the paths attackers would really take.
+
+### 1.14.6 Secure by design and memory-safe languages
+
+A large share of exploited vulnerabilities are memory-safety bugs — buffer overflows, use-after-free — in C and C++. The structural fix is writing new code in **memory-safe languages** (Rust, Go, Java, C#), which eliminate whole vulnerability classes by construction; CISA, the NSA, and major vendors now advocate this explicitly, and Rust is entering operating-system kernels and critical infrastructure. **Secure by design** generalizes the principle: default-secure configurations, safe APIs that make the insecure path hard, and vendors accepting responsibility for product security outcomes rather than shipping defaults customers must harden. It is slower than any tool purchase and worth more.
+
+### 1.14.7 Passwordless authentication
+
+Passkeys (§1.6, §1.13.3) deserve emphasis as an approach, not just a control: they remove the shared secret entirely. There is no password to phish, reuse, stuff, or leak from a breached database — the server stores only a public key. Platform passkeys (Apple, Google, Microsoft) sync across a user's devices, addressing the usability objection that kept hardware keys niche. Every account moved to passkeys deletes an entire attack category rather than mitigating it, which is why identity teams treat passwordless rollout as a multi-year strategic program.
+
+### 1.14.8 Confidential computing and privacy-preserving cryptography
+
+Encryption protects data in transit and at rest; **confidential computing** protects it *in use*. Hardware **trusted execution environments** — Intel SGX/TDX, AMD SEV-SNP, ARM CCA, and cloud offerings built on them (Azure confidential VMs, AWS Nitro Enclaves, Google Confidential Computing) — run code in enclaves whose memory even the host operating system and cloud operator cannot read, with **remote attestation** proving what code is running. **Homomorphic encryption** goes further, computing directly on ciphertext; it remains computationally expensive but is practical for narrow tasks like private set intersection and encrypted search. Together these techniques let organizations process sensitive data — including across institutional boundaries, as in cross-bank fraud analysis — without ever exposing it in plaintext.
+
+### 1.14.9 Post-quantum cryptography migration
+
+A sufficiently capable quantum computer running Shor's algorithm would break RSA and elliptic-curve cryptography (§1.5.6). The threat is already operational through **"harvest now, decrypt later"**: adversaries record encrypted traffic today to decrypt when the hardware exists, which makes long-lived secrets vulnerable now. NIST standardized the replacements in 2024 — **ML-KEM** (key encapsulation, FIPS 203), **ML-DSA** (signatures, FIPS 204), and SLH-DSA (FIPS 205) — and major platforms are deploying hybrid key exchange (classical plus ML-KEM) in TLS. The defensive approach is **crypto-agility**: inventorying where cryptography lives (a cryptographic bill of materials), abstracting algorithms behind replaceable interfaces, and migrating by data lifetime — longest-lived secrets first — rather than in a panic when the deadline arrives.
+
+### 1.14.10 Disrupting criminal infrastructure
+
+Defense increasingly goes on offense against the business model. **Takedowns and sinkholing** — seizing or redirecting botnet command-and-control domains through registrar, registry, and court action — have disrupted operations from Emotet to QakBot, often through public-private coalitions (Europol operations, the Shadowserver Foundation's remediation feeds). **Following the money** targets the cash-out layer: sanctions on mixers and exchanges, blockchain analytics (Chainalysis, TRM Labs) tracing ransom payments, and seizure of criminal wallets. Each disruption raises attacker cost and buys defenders time, even if groups re-form; the goal is to make cybercrime less profitable and less reliable as a business.
+
+### 1.14.11 Insurance and regulation as levers
+
+Two non-technical forces now shape security investment. **Cyber insurance** underwriting demands specific controls — MFA, EDR, immutable backups, tested incident plans — as conditions of coverage, effectively outsourcing a baseline standard to the market; insurers' claims data also prices risk in a way boards understand. **Regulation** does the same by law: SEC incident-disclosure rules, the EU's NIS2 and DORA, state privacy laws, and sector mandates convert good practice into obligation, with breach-notification clocks (§1.10.2) forcing the logging and readiness that make response possible. Neither replaces engineering, but both change what gets funded — and defenders who understand them get their controls bought.
+
+### Tools of the trade — new approaches
+
+| Tool | What it is for |
+|---|---|
+| Thinkst Canary / Canarytokens | Deception: honeypots and honeytokens with near-zero false positives |
+| MISP | Open-source threat-intelligence sharing (STIX/TAXII) |
+| SafeBreach / AttackIQ / Picus | Breach-and-attack simulation: continuously validating detections |
+| Censys / Cortex Xpanse | External attack surface discovery from the attacker's viewpoint |
+| AWS Nitro Enclaves / Azure confidential VMs | Confidential computing: processing data inside attested enclaves |
+| Chainalysis / TRM Labs | Blockchain analytics: tracing criminal funds to cash-out points |
+
+---
+
+## 1.15 Machine Learning Approaches to Cybersecurity
+
+Machine learning is now load-bearing in security products — the EDR, email filter, and fraud scorer you met earlier in this book are ML systems — and it is also where data scientists most often go wrong, because security data violates the assumptions of ordinary ML in instructive ways. This section is written for the practitioner who will build or evaluate these models.
+
+### 1.15.1 Why security ML is hard
+
+Four properties distinguish security problems from, say, recommendation or forecasting.
+
+**Extreme class imbalance.** Attacks are rare by design. A mail stream might contain one targeted phish per hundred thousand messages; a network, a handful of malicious flows among billions. Models optimize for the majority class unless forced not to, and accuracy becomes a meaningless metric — predicting "benign" always scores 99.999%.
+
+**The base-rate fallacy** follows. Suppose, illustratively, a detector with 99% sensitivity and 99% specificity screens 1,000,000 events of which 100 are attacks. It catches 99 attacks — and raises roughly 10,000 false alarms (1% of the 999,900 benign events). Precision is about 1%: ninety-nine of every hundred alerts are noise, and analysts learn to ignore the tool. Security ML is therefore not mainly a classification problem; it is an **alert-budget problem** — how much true signal can you deliver within the number of alerts humans can actually investigate?
+
+**Adversarial adaptation and concept drift.** The data-generating process reads your defenses and changes. Malware authors test against popular engines; phishing kits rotate infrastructure hourly; a model trained on last year's attacks decays on a timescale of weeks to months. **Concept drift** here is not weather — it is an opponent.
+
+**Label scarcity and delay.** Ground truth arrives late and incomplete: breaches are discovered months after intrusion, many attacks are never confirmed, and labeling requires scarce analyst time. Training sets are therefore biased toward attacks that were caught, which is a biased sample of attacks.
+
+None of this makes ML useless — it makes framing decisive. The wins come from ranking and triage (putting the most suspicious 0.1% in front of analysts), from features that capture behavior rather than identity, and from evaluation that respects time and alert budgets (§1.15.6).
+
+### 1.15.2 Detection use cases and methods
+
+**Malware classification.** The classic formulation is static: extract features from the file without running it — byte n-grams, header fields, imported functions, strings, section entropy — and classify. The **EMBER** dataset (millions of labeled Windows PE files with extracted features) made this a benchmark problem, and gradient-boosted trees (LightGBM, XGBoost) on EMBER-style features remain hard to beat; deep models on raw bytes (MalConv-style CNNs) compete where data is plentiful. **Dynamic analysis** complements statics: detonate the sample in a sandbox (Cuckoo/CAPE) and classify the behavior trace — API calls, file and registry operations, network requests — which catches packed and obfuscated samples whose static form is meaningless. Production AV/EDR ensembles both, plus reputation and prevalence signals.
+
+**Network intrusion detection.** Flow records (NetFlow/IPFIX: duration, bytes, packet-size statistics, port, protocol) turn traffic into tabular data suited to gradient boosting and random forests; the **CIC-IDS2017** and **UNSW-NB15** datasets are the standard public benchmarks, with the caveat that their attack mixes age quickly. Because labeled attacks are scarce, **anomaly detection** is common: autoencoders trained on benign traffic flag flows they cannot reconstruct — the **Kitsune** system showed this works online, per-device, with an ensemble of small autoencoders. DNS deserves special mention: **DGA detection** (classifying algorithmically generated domains by character-level features or small neural nets) and DNS-tunneling detection (query length, entropy, volume) catch C2 channels that hide in a protocol everyone must allow.
+
+**Phishing detection.** Three feature families combine: **URL/lexical features** (length, entropy, brand names in subdomains, punycode, newly registered domains), **content features** (NLP over email text — transformer classifiers now standard), and **visual similarity** (rendering the page and comparing screenshots or DOM structure against the brand being impersonated). Email security platforms (Proofpoint, Abnormal Security) ensemble these with sender-behavior baselines: does this executive normally send payment requests from this infrastructure?
+
+**Insider threat and UEBA.** With almost no positive labels, user-behavior analytics is anomaly detection over people: baselines of logon times, data volumes, systems touched, and peer-group comparison (your behavior vs. your team's), scored by isolation forests, autoencoders, or Bayesian risk accumulation. The **LANL** authentication dataset (multi-source logs from Los Alamos National Laboratory, with red-team events) is the public research corpus. UEBA output is a risk score for investigation, never an accusation — false positives here accuse employees.
+
+**Log anomaly detection.** System logs are sequences; **DeepLog**-style models (LSTMs or transformers over log-template sequences) learn normal orderings and flag improbable next events, catching failures and intrusions that no single log line reveals. Parsing (Drain-style template extraction) is half the engineering.
+
+**Vulnerability prioritization.** Not all CVEs matter. **EPSS** (Exploit Prediction Scoring System) models the probability a vulnerability will be exploited in the wild from CVE features, exploit-code availability, and threat-intel signals — a ranking problem that, combined with CVSS severity and asset exposure, tells patching teams what to fix first (§1.11). It is ML in service of the playbook rather than detection, and among the highest-value uses in this section.
+
+### 1.15.3 Graph ML for security
+
+Attacks are relational: an intruder moves host to host, a botnet shares infrastructure, a fraud ring shares devices. Representing entities and their interactions as a graph — the subject of Chapter 3 — turns these patterns into features and embeddings. **Lateral movement** detection models authentication graphs (user → host edges from logon logs) and flags edges that are anomalous in structure: first-time access, unusual paths, privilege-escalating routes. **C2 and botnet infrastructure** analysis clusters domains and IPs by shared registration, resolution, and certificate patterns, so taking down one node exposes its siblings. **Graph neural networks** learn node representations that propagate suspicion — an unknown domain resolving to infrastructure shared with known-bad domains inherits risk. Vendor platforms (Vectra, Darktrace, Microsoft Defender's entity graph) productize versions of this; the methods are exactly those developed in Chapter 3, applied to hosts, identities, and infrastructure instead of accounts and payments.
+
+### 1.15.4 LLMs and agents in defense
+
+Large language models have entered the SOC as force multipliers for the human bottleneck. **Alert triage and investigation copilots** (Microsoft Security Copilot, CrowdStrike Charlotte AI, Google Gemini in SecOps) summarize incidents, translate queries into KQL/SPL, explain obfuscated scripts, and draft the analyst's report. **Agentic investigation** goes further: an LLM-driven agent with tool access — querying the SIEM, enriching indicators, checking asset context — assembles the evidence chain for a verdict a human approves, the same human-in-the-loop pattern as the fraud-alert agent elsewhere in this book. **Threat-intelligence extraction** turns unstructured reporting into structured STIX objects for MISP. The limits are the familiar ones, sharpened: hallucinated indicators are dangerous, prompt injection (§1.12.1) can arrive inside the very logs and emails being analyzed, and an agent with write access to response actions needs least-privilege tooling and approval gates. LLMs compress analyst time; they do not replace the detection engineering underneath.
+
+### 1.15.5 Adversarial ML against security models
+
+Security models are attacked directly (§1.12.1). **Evasion** is the everyday case: malware authors add benign sections, rename imports, or pad files to push a classifier's score below threshold — often testing against the vendor's own product until it passes. **Poisoning** targets retraining pipelines that ingest user feedback or weakly labeled telemetry; a patient attacker who can get malicious samples labeled benign teaches the model to allow them. **Model extraction** queries an API to clone its decision boundary for offline evasion testing. Defenses are layered, as everywhere in this chapter: **robust features** that are expensive to fake (behavioral traces over static strings), **adversarial training** with generated evasive variants, ensemble diversity so one boundary is not the whole defense, rate limiting and query monitoring against extraction, signed and curated training data with label provenance, and — most important — monitoring production score distributions and outcomes for the drift that signals adaptation, with rapid retraining as the response. Assume the model will be probed; design so probing is visible and its lessons expire quickly.
+
+### 1.15.6 Evaluation done right
+
+Most security-ML failures are evaluation failures. The working rules:
+
+- **Precision at a fixed alert budget** is the headline metric: of the top *k* alerts per day your team can investigate, how many are real? Report recall at that budget alongside it.
+- **PR-AUC over ROC-AUC**: with extreme imbalance, ROC-AUC flatters — a model can score 0.99 while precision at any usable threshold is poor. The precision-recall curve shows what analysts will experience.
+- **Time-based splits, never random splits**: train on the past, test on the future. Random splits leak near-duplicate samples (the same malware family, the same campaign) across the boundary and report fantasy performance. Group-aware splitting — by malware family, campaign, or customer — is the stricter version.
+- **Leakage discipline**: features must exist at decision time. A feature derived from the investigation outcome, or from infrastructure only known-bad in hindsight, inflates offline scores and vanishes in production.
+- **Measure decay**: report performance by week since training. The decay curve, not the launch-day score, determines retraining cadence and true operating cost.
+
+### 1.15.7 Datasets and tools
+
+| Resource | What it is for |
+|---|---|
+| EMBER | Labeled PE malware features; the static-classification benchmark |
+| CIC-IDS2017 / UNSW-NB15 | Flow-based network intrusion detection benchmarks |
+| LANL auth logs | Authentication-graph and insider-threat research |
+| scikit-learn / LightGBM / XGBoost | The workhorse stack for tabular security features |
+| PyTorch / PyTorch Geometric | Deep models: byte CNNs, sequence models, GNNs |
+| CrowdStrike / Darktrace / Vectra / Microsoft Defender | Vendor ML in production: EDR, NDR, UEBA, identity risk |
+
+The through-line of this section is the through-line of the chapter: ML is one layer in a stack. It ranks, triages, and notices patterns at a scale humans cannot, inside architectures — segmentation, least privilege, phishing-resistant identity, immutable backups — that bound the cost of the cases it misses. Build it with honest evaluation and drift monitoring, and it earns its place; deploy it as a magic detector, and the base rate will collect its debt in analyst trust.
+
+### Tools of the trade — ML for security
+
+| Tool | What it is for |
+|---|---|
+| EMBER + LightGBM | Malware classification baseline that still sets the bar |
+| Kitsune (autoencoder NIDS) | Online, per-device network anomaly detection |
+| EPSS (FIRST.org) | Exploitation-probability scores for patch prioritization |
+| Microsoft Security Copilot / Charlotte AI | LLM copilots for SOC triage and investigation |
+| MITRE ATLAS | Catalog of attacks on ML systems, for threat-modeling your own models |
+
+---
+
+---
+
 ## Chapter Summary
 
 - Security protects five properties — **confidentiality, integrity, availability, authenticity, non-repudiation** — and risk is managed by reducing vulnerabilities, likelihood, and impact, never by eliminating threats.
@@ -495,6 +716,9 @@ A **supply-chain attack** compromises a trusted component — vendor software, a
 - **Security operations** (SIEM, detection engineering, hunting, forensics) exist because prevention is incomplete; **incident response** follows the NIST cycle under legal notification clocks.
 - **Vulnerability management** prioritizes CVE/CVSS findings by real-world exploitation and exposure; frameworks (NIST CSF, ISO 27001, CIS Controls) and compliance regimes (PCI DSS, SOC 2, GDPR) structure the program — but compliance is a floor, not security itself.
 - The frontier — adversarial ML, prompt injection, IoT/OT, supply-chain attacks like SolarWinds — extends every theme: verify trust, inventory components, monitor behavior.
+- Every major problem has a three-part solution — **prevent, detect, respond/recover** — and the stack works because no single control is load-bearing: phishing-resistant MFA, segmentation, least privilege, patching SLAs, and immutable backups bound the damage when any layer fails (§1.13).
+- Modern defense shifts architecture, not just controls: **zero trust** verification per request, **deception** that makes exploration itself an alert, **collective defense** through ISACs and STIX/TAXII, continuous validation by hunting and attack simulation, **memory-safe languages**, **passkeys**, **confidential computing**, and **post-quantum migration** with crypto-agility — reinforced by disrupting criminal infrastructure and by insurance/regulation as funding levers (§1.14).
+- **Security ML** succeeds as ranking under an alert budget, not as magic classification: extreme imbalance and the base-rate fallacy, adversarial drift, and delayed labels demand precision-at-budget evaluation, PR-AUC, time-based splits, and leakage discipline across malware, network, phishing, UEBA, log, graph, and vulnerability-prioritization models (§1.15).
 
 ---
 
@@ -510,3 +734,7 @@ A **supply-chain attack** compromises a trusted component — vendor software, a
 8. Explain how MFA fatigue and AiTM phishing defeat conventional MFA, and why FIDO2/passkeys resist both.
 9. The Capital One breach combined a misconfigured WAF, SSRF, and excessive IAM permissions. For each, state the control from this chapter that addresses it, and connect the incident to the shared responsibility model.
 10. A scan finds a CVSS 9.8 CVE on an internal test server and a CVSS 7.5 CVE on the internet-facing VPN appliance, the latter in CISA's KEV catalog. Which do you patch first, and why? What does your answer imply about severity vs. risk?
+11. A ransomware affiliate phishes an employee, moves laterally to a file server, and begins encrypting shares. For each stage, name one preventive, one detective, and one recovery control from §1.13 that would have stopped, caught, or contained it — and explain why immutable backups alone do not close the incident.
+12. Compare deception, threat hunting, and breach-and-attack simulation: what does each assume about the defender's knowledge, and what kind of evidence does each produce? Why do honeytoken alerts deserve faster response than SIEM alerts?
+13. A vendor claims its detector achieves 99.5% accuracy and 0.995 ROC-AUC on network traffic where 1 flow in 100,000 is malicious. Using the base-rate calculation of §1.15.1, estimate the precision at a plausible operating point, and list the evaluation questions you would ask before a pilot.
+14. Your malware classifier's detection rate decays measurably every month, and red-teamers evade it by appending benign sections to samples. Diagnose the two distinct problems (drift vs. evasion), and propose one feature-level, one training-level, and one monitoring-level countermeasure for each.
