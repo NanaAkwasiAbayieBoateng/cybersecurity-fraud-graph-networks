@@ -125,6 +125,30 @@ BA graph: mean degree 4.0, median 2, max 93  <- the mean describes almost no nod
 top hubs: [(1, 93), (5, 83), (3, 57)]
 ```
 
+The adjacency matrix is built directly from the directed edges shown in the adjacency list:
+
+```python
+adjacency_list = {
+    'A': ['B'],  # edge A -> B
+    'B': ['C'],  # edge B -> C
+    'C': ['A'],  # edge C -> A
+    'D': ['E'],  # edge D -> E
+    'E': []      # no outgoing edges
+}
+```
+
+**1. Define the row and column order.** The rows represent the source node ("from") and the columns represent the destination node ("to"), both ordered `['A', 'B', 'C', 'D', 'E']` (indices 0 to 4). For every pair of nodes $(i, j)$: place a 1 at `matrix[i][j]` if there is a directed edge from node $i$ to node $j$; place a 0 otherwise.
+
+**2. Fill it row by row.**
+
+| From \ To | A (0) | B (1) | C (2) | D (3) | E (4) | Outgoing edge(s) |
+|---|---|---|---|---|---|---|
+| **A (0)** | 0 | 1 | 0 | 0 | 0 | A -> B |
+| **B (1)** | 0 | 0 | 1 | 0 | 0 | B -> C |
+| **C (2)** | 1 | 0 | 0 | 0 | 0 | C -> A |
+| **D (3)** | 0 | 0 | 0 | 0 | 1 | D -> E |
+| **E (4)** | 0 | 0 | 0 | 0 | 0 | (none) |
+
 ### Tools — graph fundamentals
 
 | Tool | What it is for |
