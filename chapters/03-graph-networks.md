@@ -284,6 +284,18 @@ edges visible as of 2026-12-10: 2 of 3
 acct4 acct5
 ```
 
+This snippet walks through five core design principles for a fraud-detection graph — showing both how to model entities/relationships and the traps that cause false positives, leakage, or unmaintainable merges.
+
+**1. Heterogeneous MultiDiGraph (keep entities as nodes).** *What it builds:* a directed multigraph (`nx.MultiDiGraph`) with typed nodes (account, device, phone) and typed, timestamped edges (`logged_in_from`, `owns`, `paid`). Because it is a multigraph, two nodes can have more than one edge between them (e.g., repeated payments or logins over time). *Why it matters:* keeping `dev-1` as a node preserves degree and fan-out semantics (3 accounts share `dev-1`, 1 account uses `dev-2`), whereas collapsing everything into account-to-account edges loses how accounts are connected.
+
+**2. The bipartite projection trap.** *What happens:* projecting a bipartite graph of $n$ accounts connected to a single popular device into an account-account graph creates a complete clique of $\binom{n}{2} = \frac{n(n-1)}{2}$ edges. For $n = 50$, 50 bipartite edges explode into 1,225 synthetic edges. *Why it matters in fraud:* shared infrastructure like carrier NAT gateways, corporate VPNs, kiosks, or public Wi-Fi routers naturally attaches to many accounts. Projecting them turns normal hub traffic into fake "fraud rings" and wrecks community detection, centrality, and GNN message passing.
+
+**3. Reversible entity resolution (score and threshold, don't blindly merge).** *How the toy scorer works:* for each unique pair $(r_1, r_2)$, it sums weighted signals: 0.5 for exact phone match, 0.3 for matching first 4 chars of the email local part, 0.2 for matching last name. Pair 1-2 scores 0.70 (0.5 + 0.2, since `jsmi` $\neq$ `john`), crossing a 0.7 merge-candidate threshold; pairs 1-3 and 2-3 score 0.20 (last name only). *Why it matters:* hard-merging records destroys provenance. Storing match scores/evidence lets analysts audit false links, tune thresholds, and split clusters later without rebuilding history.
+
+**4. Point-in-time ("as-of") time semantics.** *What it does:* filters edges to `ts <= "2026-12-10"`, keeping 2 of 3 edges and dropping `acct5 -> acct1` (2026-12-20). *Why it matters:* graph features computed from future edges leak post-decision behavior (such as mule cash-out or chargeback rings) into training labels. In production, use strict causal windows (< or <= depending on whether same-event attributes are allowed, with deterministic tie-breaking on identical timestamps).
+
+**5. Relational storage and multi-hop SQL self-joins.** *What it does:* loads the edge table into an in-memory SQLite database and runs a self-join (`e1.dst = e2.src`) starting from `acct1` to find hop1 = `acct4` and hop2 = `acct5`. *Why it matters:* for shallow, bounded traversals (1–3 hops) on partitioned tables, SQL/columnar joins are often simpler to govern and audit than a separate graph store. The trade-off is query complexity and cost growth as hop depth rises or cycles/fan-out expand — where recursive CTEs, precomputed aggregates, or a dedicated graph engine become necessary.
+
 ### Tools — graph design and storage
 
 | Tool | What it is for |
