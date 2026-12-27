@@ -83,6 +83,9 @@ Consequences: means mislead (the "average degree" describes almost no actual nod
 Building the graph, both representations, components/cycles/paths, and a heavy-tailed degree distribution:
 
 ```python
+import networkx as nx
+import numpy as np
+
 print("\n== 3.1 Graph fundamentals ==")
 # Worked example 3.1: A->B->C->A cycle plus D->E
 G = nx.DiGraph([("A", "B"), ("B", "C"), ("C", "A"), ("D", "E")])
@@ -202,6 +205,12 @@ Where the graph lives determines what questions are cheap:
 A typed heterogeneous schema with the device kept as a node, the projection trap measured, miniature entity resolution, as-of time filtering, and 2-hop queries over an edge table:
 
 ```python
+import sqlite3
+from collections import Counter
+
+import networkx as nx
+import pandas as pd
+
 print("\n== 3.2 Designing a fraud graph ==")
 # Heterogeneous graph: typed nodes, typed timestamped edges.
 # Keep the device as a node - do NOT project to account-account edges.
@@ -328,6 +337,8 @@ The fraud interpretation is direct: score flows along transaction edges, so acco
 Every measure in this section on one small laundering network, Worked Example 3.2 verified, and personalized PageRank as risk diffusion from a confirmed collector:
 
 ```python
+import networkx as nx
+
 print("\n== 3.3 Centrality ==")
 # A laundering-flavoured network: victims -> mules -> broker -> collector,
 # plus a side cluster only reachable through the broker.
@@ -421,6 +432,14 @@ Usually nobody hands you the true partition. Evaluate by triangulation: (1) *int
 Louvain and label propagation on a shared-attribute graph with a planted ring, modularity, and the bootstrap-stability evaluation of §3.4.3:
 
 ```python
+import sys
+
+import networkx as nx
+import numpy as np
+
+sys.path.insert(0, "code")  # run from the repo root: companion script lives in code/
+from chapter3_examples import build_world
+
 print("\n== 3.4 Community structure ==")
 G, legit, ring, device_of = build_world()
 # Community detection on the shared-device bipartite graph, projected
@@ -514,6 +533,13 @@ Much of graph-based fraud detection is **guilt by association**: risk propagates
 The four heuristics priced against each other — Adamic–Adar is the only one that distinguishes a rare shared device from a giant merchant — then ring expansion from a confirmed mule:
 
 ```python
+import sys
+
+import networkx as nx
+
+sys.path.insert(0, "code")  # run from the repo root: companion script lives in code/
+from chapter3_examples import build_world
+
 print("\n== 3.5 Link analysis ==")
 # Two accounts sharing a rare device (degree 3) vs two sharing a
 # giant merchant (degree 10,000): Adamic-Adar prices the difference.
@@ -606,6 +632,16 @@ A useful audit: pick a test transaction and ask of every feature, "could this nu
 The feature taxonomy as code, label-propagation scoring seeded from one confirmed node, and point-in-time reconstruction showing exactly what the full-graph feature leaks:
 
 ```python
+import sys
+from collections import Counter
+
+import networkx as nx
+import numpy as np
+import pandas as pd
+
+sys.path.insert(0, "code")  # run from the repo root: companion script lives in code/
+from chapter3_examples import build_world
+
 print("\n== 3.6 Graph features for ML ==")
 G, legit, ring, device_of = build_world()
 undirected = G.to_undirected()
@@ -699,9 +735,15 @@ Standard uses: as **features** appended to a GBM (often the largest graph-derive
 DeepWalk-style random walks factorized via PMI + SVD (the §3.7.3 closed-form view), then similarity search from a confirmed mule:
 
 ```python
-print("\n== 3.7 Node embeddings ==")
+import sys
+
+import numpy as np
 from sklearn.decomposition import TruncatedSVD
 
+sys.path.insert(0, "code")  # run from the repo root: companion script lives in code/
+from chapter3_examples import build_world
+
+print("\n== 3.7 Node embeddings ==")
 G, legit, ring, device_of = build_world()
 U = G.to_undirected()
 nodes = sorted(U.nodes)
@@ -796,6 +838,9 @@ GNNs earn their complexity when relationships are heterogeneous, temporal, and t
 Message passing and a GCN layer implemented directly in NumPy — heterophily and over-smoothing made visible — plus GraphSAGE's inductive embedding of a just-opened account. Production frameworks (PyTorch Geometric, DGL) automate exactly this arithmetic:
 
 ```python
+import networkx as nx
+import numpy as np
+
 print("\n== 3.8 Graph neural networks ==")
 # Tiny graph: mule M fed by victims V1..V3, paying organizer ORG.
 # Feature = [amount_in_norm, account_age_norm, is_new_device]
@@ -883,6 +928,16 @@ Graph anomaly detection looks for substructures that violate the graph's normal 
 The case patterns as detectors: shared-attribute cores, mule pass-through ratio, a Poisson scan statistic for bursts, and first-seen-edge novelty for ATO and lateral movement:
 
 ```python
+import sys
+from collections import Counter
+from math import exp, factorial
+
+import networkx as nx
+import pandas as pd
+
+sys.path.insert(0, "code")  # run from the repo root: companion script lives in code/
+from chapter3_examples import build_world
+
 print("\n== 3.9 Anomaly and fraud detection on graphs ==")
 G, legit, ring, device_of = build_world()
 
@@ -910,7 +965,6 @@ for acct in ["M", "SHOP"]:
 
 # Burst / scan statistic: new counterparties per day vs baseline.
 # Poisson tail: P(X >= observed | expected) flags the burst.
-from math import exp, factorial
 def poisson_sf(k, lam):   # sum the tail directly (1 - CDF cancels)
     return sum(exp(-lam) * lam ** i / factorial(i) for i in range(k, k + 60))
 print(f"dormant account, baseline 2 new counterparties/day, "
@@ -974,10 +1028,16 @@ NetworkX loads the whole graph into Python objects; it is comfortable into the l
 Why sparse representations and sampled algorithms are the escalation ladder, and the incremental windowed features a streaming layer actually maintains:
 
 ```python
-print("\n== 3.10 Scale and systems ==")
+import sys
 import time
-from scipy import sparse
+from collections import Counter
 
+import networkx as nx
+
+sys.path.insert(0, "code")  # run from the repo root: companion script lives in code/
+from chapter3_examples import build_world
+
+print("\n== 3.10 Scale and systems ==")
 # Adjacency as a sparse matrix: memory scales with edges, not n^2
 G, legit, ring, device_of = build_world(n_legit=5000)
 A = nx.to_scipy_sparse_array(G)
@@ -1058,6 +1118,9 @@ Graph methods amplify both signal and harm, and a textbook that taught only the 
 Auditing a guilt-by-association rule by group before deploying it — the flagged rate and precision each group would experience:
 
 ```python
+import numpy as np
+import pandas as pd
+
 print("\n== 3.11 Ethics and limits ==")
 # Rule under audit: "decline anyone sharing a device with confirmed
 # fraud." Measure who it hits, by group, before it ships (3.5.3, 3.11).
