@@ -70,6 +70,130 @@ Investigators are the scarcest resource in the system, and their decisions gener
 - **Structured dispositions.** Analysts record outcomes in a controlled vocabulary (confirmed fraud — type; legitimate; inconclusive) rather than free text. Label quality is a design property of the UI, which must also distinguish "no fraud found" from "not yet reviewed" — conflating them poisons labels.
 - **Automation boundaries.** Low-risk automation (auto-approve below a score floor, auto-decline on hard rules) reserves human attention for the ambiguous middle, where judgment adds information the model lacks.
 
+### 5.1.6 Graph features at production scale: the three layers
+
+A recurring production question is deceptively simple: *with several million transactions and account/device data, what actually computes the graph features?* The answer is rarely a graph database. Production graph features are produced by three layers, each with its own tooling:
+
+| Layer | Job | Typical production tool |
+|---|---|---|
+| **Batch features** | Degree, shared-device counts, connected components, PageRank, community ID, 2-hop counts | **Spark + GraphFrames** at large scale; **DuckDB / Polars SQL** at several-million rows — often enough, as the demo below shows |
+| **Streaming features** | Distinct accounts per device in the last 1h/24h, velocity counters | **Kafka + Flink** (or Spark Structured Streaming) — rolling state, not graph algorithms |
+| **Serving** | Point-in-time-correct lookup at scoring time, single-digit milliseconds | **Feature store** (Feast, Tecton, Databricks) over **Redis / DynamoDB** |
+
+Graph databases (**Neo4j + GDS**, Neptune, TigerGraph) are mainly for *investigator traversal* — "show me this account's 2-hop neighborhood" in the console of Section 5.1.5 — not for computing the features themselves. The same division of labor applies to GNNs (Section 5.1.3): PyTorch Geometric / DGL for training, embeddings computed nightly in batch and served from the feature store; almost nobody runs live GNN inference per transaction.
+
+**Three rules matter more than the tool:**
+
+1. **Collapse to edges before you join.** Reduce transactions to distinct `(account, device)` pairs first, then self-join the edge table. Self-joining raw transactions is where the quadratic blow-up lives — an account with 1,000 transactions on one device contributes one edge, not 1,000 rows to every join. (Step 1 of the demo below.)
+2. **Point-in-time correctness.** A feature for a transaction at time *t* may only use edges seen before *t*. Batch features computed over the full window and joined back to training rows leak the future — the leakage problem of Section 3.6.3. Feature stores exist largely to enforce this; in DuckDB, add `WHERE event_time < cutoff` per training snapshot.
+3. **Cap the hubs.** One shared IP or device — a NAT gateway, a phone-farm emulator — can connect thousands of accounts and explode 2-hop counts, drowning the ring signal in legitimate sharing. Production code caps or down-weights high-degree entities (for example `1 / log(degree)` weighting) before counting neighbors.
+
+**When to move up a tier:**
+
+- **Stay on DuckDB/Polars** while edges fit comfortably in memory; tens of millions of edges is fine on one machine.
+- **Move to Spark + GraphFrames** when the data is partitioned across a lake anyway, or components/PageRank must run over billions of edges.
+- **Add Neo4j** only when humans need interactive traversal during investigations.
+- **igraph / graph-tool** when fast centrality or community detection is needed in Python on one machine; NetworkX stays a teaching and prototyping tool.
+
+In one sentence: at several million transactions, compute graph features in batch with DuckDB or Spark/GraphFrames — collapsing to account–device edges first — maintain rolling shared-device counters in Flink, and serve everything point-in-time-correct from a feature store over Redis; a graph database is for investigators exploring neighborhoods, not for feature computation.
+
+#### Applied Python — §5.1.6
+
+The batch layer on one machine: 3,000,000 synthetic transactions (most accounts on 1–2 devices, plus a planted shared-device ring — 0.2% of transactions spread over 500 hot devices), collapsed to distinct account–device edges, then degree and 2-hop features computed in DuckDB SQL. The full script is [`code/graph_features_production_demo.py`](../code/graph_features_production_demo.py); in real use, swap the synthetic generator for `read_parquet('transactions/*.parquet')`.
+
+```python
+import time
+
+import duckdb
+import numpy as np
+
+N_TXN = 3_000_000
+N_ACCOUNTS = 300_000
+N_DEVICES = 400_000
+rng = np.random.default_rng(7)
+
+t0 = time.perf_counter()
+account = rng.integers(0, N_ACCOUNTS, N_TXN)
+# Most accounts stick to 1-2 devices; a small ring shares devices across accounts.
+device = (account * 2654435761 % N_DEVICES + rng.integers(0, 2, N_TXN)) % N_DEVICES
+ring = rng.random(N_TXN) < 0.002                      # 0.2% planted shared-device ring
+device[ring] = rng.integers(0, 500, ring.sum())       # 500 hot devices, many accounts
+amount = np.round(rng.lognormal(3.5, 1.0, N_TXN), 2)
+print(f"generated {N_TXN:,} transactions in {time.perf_counter()-t0:.1f}s")
+
+con = duckdb.connect()
+con.register("txn", {"account_id": account, "device_id": device, "amount": amount})
+
+t0 = time.perf_counter()
+features = con.execute("""
+WITH edges AS (                       -- step 1: collapse to distinct edges
+    SELECT DISTINCT account_id, device_id FROM txn
+),
+device_stats AS (                     -- degree on the device side
+    SELECT device_id,
+           COUNT(*)        AS accounts_per_device,
+           COUNT(*) - 1    AS other_accounts_on_device
+    FROM edges GROUP BY device_id
+),
+account_stats AS (                    -- degree on the account side
+    SELECT account_id, COUNT(*) AS devices_per_account
+    FROM edges GROUP BY account_id
+),
+two_hop AS (                          -- account -> device -> other accounts
+    SELECT e.account_id,
+           COUNT(DISTINCT e2.account_id) - 1 AS two_hop_accounts_via_device
+    FROM edges e
+    JOIN edges e2 USING (device_id)
+    GROUP BY e.account_id
+)
+SELECT a.account_id,
+       a.devices_per_account,
+       t.two_hop_accounts_via_device,
+       MAX(d.accounts_per_device) AS max_accounts_on_any_of_my_devices
+FROM account_stats a
+JOIN two_hop t USING (account_id)
+JOIN edges e USING (account_id)
+JOIN device_stats d USING (device_id)
+GROUP BY a.account_id, a.devices_per_account, t.two_hop_accounts_via_device
+""").fetchdf()
+elapsed = time.perf_counter() - t0
+
+print(f"edge collapse + degree + 2-hop features for {len(features):,} accounts "
+      f"in {elapsed:.1f}s (single machine, DuckDB)")
+print("\nMost connected accounts (the planted ring should surface here):")
+print(features.nlargest(5, "two_hop_accounts_via_device").to_string(index=False))
+print("\nFeature summary:")
+print(features.describe().round(2).to_string())
+```
+
+Output (seed 7; timings vary by machine):
+
+```text
+generated 3,000,000 transactions in 0.3s
+edge collapse + degree + 2-hop features for 299,990 accounts in 0.6s (single machine, DuckDB)
+
+Most connected accounts (the planted ring should surface here):
+ account_id  devices_per_account  two_hop_accounts_via_device  max_accounts_on_any_of_my_devices
+     134258                    3                           47                                 19
+      60401                    3                           43                                 21
+      44350                    2                           43                                 25
+     265138                    2                           43                                 26
+     147714                    2                           42                                 23
+
+Feature summary:
+       account_id  devices_per_account  two_hop_accounts_via_device  max_accounts_on_any_of_my_devices
+count   299990.00            299990.00                    299990.00                          299990.00
+mean    149998.70                 2.01                         1.79                               2.26
+std      86603.39                 0.18                         2.24                               1.91
+min          0.00                 1.00                         0.00                               1.00
+25%      74998.25                 2.00                         1.00                               2.00
+50%     149997.50                 2.00                         2.00                               2.00
+75%     225000.75                 2.00                         2.00                               2.00
+max     299999.00                 4.00                        47.00                              26.00
+```
+
+The planted ring surfaces immediately: the most connected accounts reach 42–47 other accounts in 2 hops via a shared device, against a median of 2 — and the whole computation, edge collapse included, takes well under a second on a single machine. That is the practical lesson of this section: at several-million-row scale, the bottleneck is almost never the graph algorithm. It is collapsing to edges before joining, keeping features point-in-time-correct, and capping hubs so legitimate sharing does not masquerade as a ring. From here, the feature table joins back to transactions for training, or is written to the feature store for scoring (Section 5.1.1).
+
 ### Tools — Section 5.1
 
 | Function | Representative tools |
@@ -80,6 +204,7 @@ Investigators are the scarcest resource in the system, and their decisions gener
 | Online serving stores | Redis, Apache Cassandra, DynamoDB, ScyllaDB |
 | Model serving | Seldon Core, KServe, Triton Inference Server, BentoML, ONNX Runtime |
 | Batch/lakehouse | Apache Spark, Apache Iceberg, Delta Lake, dbt |
+| Graph feature computation | DuckDB, Polars (single machine); Spark + GraphFrames (distributed) |
 | Graph stores & analytics | Neo4j, TigerGraph, Amazon Neptune, NetworkX (offline) |
 | Case management | Commercial fraud platforms; in-house consoles built on workflow engines |
 
